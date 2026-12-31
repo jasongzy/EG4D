@@ -6,7 +6,11 @@
 >
 > Qi Sun∗, Zhiyang Guo∗, Ziyu Wan, Jing Nathan Yan, Shengming Yin, Wengang Zhou, Jing Liao, Houqiang Li
 
-<a href='https://arxiv.org/abs/2405.18132v1'><img src='https://img.shields.io/badge/Paper-Arxiv-red'>
+<a href='https://arxiv.org/abs/2405.18132v1'><img src='https://img.shields.io/badge/Paper-Arxiv-red'></a>
+
+[Pretrained checkpoints](#pretrained-checkpoints) · [Video demo and sample inputs (ICLR supplement, 82 MiB ZIP)](https://proceedings.iclr.cc/paper_files/paper/2025/file/4c2eb991688a73864e42270d9246d4cb-Supplemental-Conference.zip)
+
+Open `supplementary-EG4D/EG4D-video.mp4` and jump to **01:07** for the 4D results. The clips in `videos/svd/` are single-view inputs, not final renders.
 
 ## News
 + 2025.2.14: Code released!
@@ -29,15 +33,34 @@ pip install -e ./submodules/generative-models
 pip install -e ./submodules/diffusers
 ```
 
+## Pretrained checkpoints
+
+| Stage | Hugging Face model | How it is loaded |
+| --- | --- | --- |
+| I: image to video | [SVD-XT](https://huggingface.co/stabilityai/stable-video-diffusion-img2vid-xt) | `svd_xt.safetensors` for `--version svd_xt` |
+| I: video to orbit views | [SV3D-P](https://huggingface.co/stabilityai/sv3d) | `sv3d_p.safetensors` (access required) |
+| I: image conditioning | [OpenCLIP ViT-H/14](https://huggingface.co/laion/CLIP-ViT-H-14-laion2B-s32B-b79K) | Loaded by OpenCLIP |
+| III: image refinement | [SDXL-Turbo](https://huggingface.co/stabilityai/sdxl-turbo) and [FP16 VAE](https://huggingface.co/madebyollin/sdxl-vae-fp16-fix) | Loaded by Diffusers on first use |
+
+Request access on the SV3D model page and sign in with `hf auth login` (`huggingface-cli login` on older clients). From the repository root, download the two sampler files (about 18 GiB total):
+
+```bash
+python - <<'PY'
+from huggingface_hub import hf_hub_download
+
+dest = "submodules/generative-models/checkpoints"
+hf_hub_download("stabilityai/sv3d", "sv3d_p.safetensors", local_dir=dest)
+hf_hub_download("stabilityai/stable-video-diffusion-img2vid-xt", "svd_xt.safetensors", local_dir=dest)
+PY
+```
+
+If you already have a suitable single-view video, skip SVD-XT and pass the video to `prepare_dataset.py`. The scene-specific `fine_30000.pth` used by Stage III is produced by Stage II, not a pretrained download.
+
 ## Usage
 
 Run the examples from the EG4D repository root.
 
 ### Stage I: View & Dynamic Generation
-
-For `--version svd_xt`, download `svd_xt.safetensors` from <https://huggingface.co/stabilityai/stable-video-diffusion-img2vid-xt> to `./submodules/generative-models/checkpoints/svd_xt.safetensors`.
-
-Download SV3D checkpoint from <https://huggingface.co/stabilityai/sv3d> to `./submodules/generative-models/checkpoints/sv3d_p.safetensors`.
 
 ```bash
 name=luigi
