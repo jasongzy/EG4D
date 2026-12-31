@@ -1,38 +1,57 @@
-# EG4D: Explicit Generation of 4D Object without Score Distillation (ICLR 2025)
+<h1 align="center">EG4D</h1>
 
-![SDXL-Turbo refinement of a cat in a blue coat and a rabbit in a red robe](./assets/refinement.gif)
+<p align="center">
+  <strong>Explicit Generation of 4D Object without Score Distillation</strong><br>
+  ICLR 2025
+</p>
 
-**Refinement preview.** These are SDXL-Turbo targets generated from the paper's single-view clips with `--refine_seed 42`, not final 4D renders. Powered by Stability AI.
+<p align="center">
+  <a href="https://qiisun.github.io/">Qi Sun</a><sup>*</sup> ·
+  <a href="https://jasongzy.github.io/">Zhiyang Guo</a><sup>*</sup> ·
+  <a href="http://raywzy.com/">Ziyu Wan</a> ·
+  <a href="https://nathanyanjing.github.io/">Jing Nathan Yan</a> ·
+  <a href="https://shengming-yin.github.io/">Shengming Yin</a><br>
+  <a href="http://staff.ustc.edu.cn/~zhwg/">Wengang Zhou</a><sup>†</sup> ·
+  <a href="https://www.cityu.edu.hk/stfprofile/jingliao.htm">Jing Liao</a><sup>†</sup> ·
+  <a href="http://staff.ustc.edu.cn/~lihq/en/">Houqiang Li</a><br>
+  <sub>* Equal contribution &nbsp; † Corresponding authors</sub>
+</p>
 
-![framework](./assets/framework.png)
+<p align="center">
+  <a href="https://proceedings.iclr.cc/paper_files/paper/2025/hash/4c2eb991688a73864e42270d9246d4cb-Abstract-Conference.html"><strong>Paper</strong></a> ·
+  <a href="https://arxiv.org/abs/2405.18132">arXiv</a> ·
+  <a href="https://qiisun.github.io/assets/video/iclr25-eg4d.mp4"><strong>4D demo</strong></a> ·
+  <a href="./gallery/README.md"><strong>Gallery</strong></a> ·
+  <a href="#installation">Install</a> ·
+  <a href="#pretrained-checkpoints">Checkpoints</a> ·
+  <a href="#usage">Quick start</a> ·
+  <a href="#citation">Cite</a>
+</p>
 
-> **EG4D: Explicit Generation of 4D Object without Score Distillation**
->
-> Qi Sun∗, Zhiyang Guo∗, Ziyu Wan, Jing Nathan Yan, Shengming Yin, Wengang Zhou, Jing Liao, Houqiang Li
+<p align="center">
+  <a href="./gallery/README.md"><img src="./assets/monkey-tiger.gif" width="768" alt="Single-view refinement previews of a monkey riding a bicycle and a tiger playing guitar"></a><br>
+  <strong>Figure 3 subjects</strong> · Single-view SDXL-Turbo refinement targets, not 4D renders.<br>
+  <a href="./gallery/README.md">See all six previews and how they were made →</a> · <sub>Powered by Stability AI</sub>
+</p>
 
-<a href='https://arxiv.org/abs/2405.18132v1'><img src='https://img.shields.io/badge/Paper-Arxiv-red'></a>
+EG4D turns a single image into a moving 3D object you can render from different viewpoints. It generates motion and camera views, fits a dynamic Gaussian representation, then refines the result with an image diffusion model.
 
-[Pretrained checkpoints](#pretrained-checkpoints) · [Video demo and sample inputs (ICLR supplement, 82 MiB ZIP)](https://proceedings.iclr.cc/paper_files/paper/2025/file/4c2eb991688a73864e42270d9246d4cb-Supplemental-Conference.zip)
+![EG4D pipeline: generate multi-view videos, reconstruct a 4D object, then refine its appearance](./assets/framework.png)
 
-Open `supplementary-EG4D/EG4D-video.mp4` and jump to **01:07** for the 4D results. The clips in `videos/svd/` are single-view inputs, not final renders.
-
-## News
-+ 2025.2.14: Code released!
-+ 2025.1.23: Accepted by ICLR 2025!
-+ 2024.5.28: Released on the arXiv!
+**Watch the paper results:** [Play the short 4D demo](https://qiisun.github.io/assets/video/iclr25-eg4d.mp4) or [download the ICLR supplement](https://proceedings.iclr.cc/paper_files/paper/2025/file/4c2eb991688a73864e42270d9246d4cb-Supplemental-Conference.zip) (82 MiB ZIP). In `supplementary-EG4D/EG4D-video.mp4`, jump to **01:07** for the authors' 4D renders.
 
 ## Installation
 
+Use a CUDA-capable GPU and install FFmpeg for video processing. Clone both customized submodules with the repository:
+
 ```bash
-git clone https://github.com/jasongzy/eg4d --recursive
+git clone --recursive https://github.com/jasongzy/EG4D.git eg4d
 cd eg4d
-conda create -n eg4d python=3.10 
+conda create -n eg4d python=3.10
 conda activate eg4d
 
 conda install pytorch==2.0.1 torchvision==0.15.2 torchaudio==2.0.2 pytorch-cuda=11.8 -c pytorch -c nvidia
 pip install -r requirements.txt
-
-# install customized modules
 pip install -e ./submodules/generative-models
 pip install -e ./submodules/diffusers
 ```
@@ -58,11 +77,11 @@ hf_hub_download("stabilityai/stable-video-diffusion-img2vid-xt", "svd_xt.safeten
 PY
 ```
 
-If you already have a suitable single-view video, skip SVD-XT and pass the video to `prepare_dataset.py`. The scene-specific `fine_30000.pth` used by Stage III is produced by Stage II, not a pretrained download.
+If you already have a single-view video, skip the SVD-XT download. You still need SV3D-P to generate the other views. Stage II produces the scene-specific `fine_30000.pth` used by Stage III.
 
 ## Usage
 
-Run the examples from the EG4D repository root.
+Run each stage from the repository root. The example uses the [included image](./data/images/luigi.png). To start from a paper clip instead, follow the [video instructions](./gallery/README.md#start-from-a-paper-clip) and continue at Stage II.
 
 ### Stage I: View & Dynamic Generation
 
@@ -78,11 +97,18 @@ python prepare_dataset.py \
     --output_dir "./data/${name}" --ref --ref_ema --ref_strength 0.5
 ```
 
-`prepare_dataset.py` uses the repository's `submodules/generative-models` by default, or a checkout specified with `--gm_path`. SV3D inherits `CUDA_VISIBLE_DEVICES` unless you pass `--gpu N`. Install `ffmpeg` for frame extraction; `--interp` additionally needs `ffprobe` and RIFE.
+This writes the training data to `data/luigi/multiviews/`. Each input frame gets an orbit of 21 views.
+
+<details>
+<summary>GPU selection, interpolation and reusing existing views</summary>
+
+`prepare_dataset.py` uses the repository's `submodules/generative-models` by default, or a checkout specified with `--gm_path`. SV3D inherits `CUDA_VISIBLE_DEVICES` unless you pass `--gpu N`. The `--interp` option additionally needs `ffprobe` and RIFE.
 
 Use a fresh output directory (or an empty `multiviews` directory) for a new SV3D run. To reuse existing `multiviews/000000.mp4`, `000001.mp4`, ... orbit videos, pass `--skip_sv3d` with the original `--elevation`. If the views were already extracted, also pass `--skip_process_videos` (and `--interp` for interpolated views).
 
-Each SV3D orbit must contain 21 views (84 after interpolation). New runs record the frame count and elevation in `multiviews/sampling.json`. For older data without this file, check the elevation yourself; without `dynamic.mp4` as well, a missing tail of the sequence cannot be detected.
+Each interpolated orbit must contain 84 views. New runs record the frame count and elevation in `multiviews/sampling.json`. For older data without this file, check the elevation yourself; without `dynamic.mp4` as well, a missing tail of the sequence cannot be detected.
+
+</details>
 
 ### Stage II: Coarse 4D Reconstruction
 
@@ -97,7 +123,7 @@ python train.py \
 
 ### Stage III: Diffusion Refinement
 
-Put a plain-text prompt describing your subject in `prompt.txt` in the dataset directory passed to `-s`. Pass the Stage II **fine** checkpoint file (by default, `fine_30000.pth`); passing a directory only works if it contains a `best_*.pth` checkpoint.
+Write a one-line description of the subject in `data/luigi/multiviews/prompt.txt` (the directory passed to `-s`). Use the Stage II **fine** checkpoint file below. A directory works only if it contains a `best_*.pth` checkpoint.
 
 ```bash
 name=luigi
@@ -109,11 +135,18 @@ python train_refine.py \
     --do
 ```
 
-Optionally add `--refine_seed 42` to reuse the same SDXL random noise across
-frames of each view, independently of camera sampling order. Different views
-use separate random streams. If `view_index` is missing, the frame's camera UID
-is used instead. Omitting the flag (or passing `--refine_seed -1`) keeps the
-original RNG behavior.
+**Output:** Stage III automatically renders the final model. Look for `output/luigi-refine/video/ours_<iteration>/video_rgb.mp4` and the individual frames in the adjacent `renders/` directory.
+
+**Optional fixed noise:** Add `--refine_seed 42` to reuse the same SDXL noise across frames of each view, regardless of camera sampling order. Different views use separate random streams. If `view_index` is missing, the camera UID is used instead. Omitting the flag or passing `--refine_seed -1` keeps the original random sampling behavior.
+
+<details>
+<summary>Release history</summary>
+
+- 2025-02-14: Code released.
+- 2025-01-23: Accepted at ICLR 2025.
+- 2024-05-28: Preprint released on arXiv.
+
+</details>
 
 ## Citation
 
@@ -124,3 +157,4 @@ original RNG behavior.
   booktitle={ICLR},
   year={2025}
 }
+```
