@@ -28,6 +28,7 @@ class FourDGSdataset(Dataset):
             FovX = focal2fov(self.dataset.focal[0], image.shape[2])
             FovY = focal2fov(self.dataset.focal[0], image.shape[1])
             image_path = self.dataset.image_paths[index]
+            time_index = view_index = None
         except:
             caminfo: CameraInfo = self.dataset[index]
             image = caminfo.image
@@ -39,8 +40,8 @@ class FourDGSdataset(Dataset):
             image_path = caminfo.image_path
             if not (image_path.endswith(".jpg") or image_path.endswith(".png")):
                 image_path = os.path.join(image_path, caminfo.image_name)
-            time_index = caminfo.time_index
-            view_index = caminfo.view_index
+            time_index = getattr(caminfo, "time_index", None)
+            view_index = getattr(caminfo, "view_index", None)
 
         # from time import perf_counter
         # tic = perf_counter()

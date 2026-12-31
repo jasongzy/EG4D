@@ -165,6 +165,7 @@ class OptimizationParams(ParamGroup):
         self.stop_deform = True
 
         self.refine_step=10
+        self.refine_seed = -1
 
         super().__init__(parser, "Optimization Parameters")
 

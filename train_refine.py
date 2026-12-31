@@ -10,10 +10,13 @@
 #
 import os
 import random
+import subprocess
 import sys
 from argparse import ArgumentParser, Namespace
 from glob import glob
+from pathlib import Path
 from random import randint
+from tempfile import TemporaryDirectory
 
 import lpips
 import numpy as np
@@ -39,6 +42,26 @@ try:
     TENSORBOARD_FOUND = True
 except ImportError:
     TENSORBOARD_FOUND = False
+
+
+def final_snapshot_path(scene: Scene, iteration: int):
+    destination = Path(scene.model_path) / "point_cloud" / f"iteration_{iteration}"
+    if os.path.lexists(destination):
+        raise FileExistsError(f"Refusing to overwrite {destination}; use a fresh --model_path.")
+    return destination
+
+
+def save_final_gaussians(scene: Scene, iteration: int):
+    destination = final_snapshot_path(scene, iteration)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".refine-", dir=destination.parent) as directory:
+        staged = Path(directory) / "snapshot"
+        staged.mkdir()
+        scene.gaussians.save_ply(str(staged / "point_cloud.ply"))
+        scene.gaussians.save_deformation(str(staged))
+        if os.path.lexists(destination):
+            raise FileExistsError(f"Refinement output appeared during save: {destination}")
+        staged.rename(destination)
 
 
 def scene_reconstruction(
@@ -72,7 +95,17 @@ def scene_reconstruction(
             (model_params, first_iter) = torch.load(checkpoint)
             # assert first_iter == int(ckpt_iter)
             first_iter = int(ckpt_iter)
+            if first_iter < 0:
+                raise ValueError(f"Invalid checkpoint iteration: {first_iter}")
             gaussians.restore(model_params, opt)
+
+    max_iter_refine = 15000
+    offset_iter = 5000
+    iter_range = range(first_iter, min(train_iter, first_iter + max_iter_refine))
+    if stage == "fine":
+        if not iter_range:
+            raise ValueError(f"No refinement iterations: checkpoint at {first_iter}, target {train_iter}")
+        final_snapshot_path(scene, iter_range.stop)
 
     gaussians._xyz.requires_grad = False
     # gaussians._features_dc.requires_grad = False
@@ -94,13 +127,9 @@ def scene_reconstruction(
     viewpoint_stack = None
     ema_loss_for_log = 0.0
     ema_psnr_for_log = 0.0
-    final_iter = train_iter
-    max_iter_refine = 15000
-    offset_iter = 5000
 
     if opt.lambda_lpips != 0:
         lpips_model = lpips.LPIPS(net="alex", verbose=False).cuda()
-    iter_range = range(first_iter, min(final_iter, first_iter + max_iter_refine))
     progress_bar = tqdm(iter_range, desc=f"Training-{stage}", dynamic_ncols=True)
     first_iter += 1
     video_cams = scene.getVideoCameras()
@@ -246,6 +275,8 @@ def scene_reconstruction(
                 text=text,
                 strength_step=opt.refine_step,
                 uid=viewpoint_cam.uid,
+                view_index=getattr(viewpoint_cam, "view_index", None),
+                refine_seed=None if opt.refine_seed == -1 else opt.refine_seed,
             )
             loss += opt.lambda_diffusion * loss_diffusion
         loss += Ll1 * 0
@@ -354,6 +385,13 @@ def scene_reconstruction(
                 print("\n[ITER {}] Saving Checkpoint".format(iteration))
                 torch.save((gaussians.capture(), iteration), scene.model_path + f"/{stage}_" + str(iteration) + ".pth")
 
+    if stage == "fine":
+        final_iteration = iter_range.stop
+        print(f"\n[ITER {final_iteration}] Saving final refined Gaussians")
+        with torch.no_grad():
+            save_final_gaussians(scene, final_iteration)
+        return final_iteration
+
 
 def training(
     dataset,
@@ -393,7 +431,7 @@ def training(
             opt.coarse_iterations,
             timer,
         )
-    scene_reconstruction(
+    return scene_reconstruction(
         dataset,
         opt,
         hyper,
@@ -560,7 +598,6 @@ if __name__ == "__main__":
         else:
             raise FileNotFoundError(f"No best checkpoint found in {args.start_checkpoint}")
     print(f"Starting from checkpoint: {args.start_checkpoint}")
-    args.save_iterations.append(args.iterations)
     if args.configs:
         import mmcv
 
@@ -576,7 +613,7 @@ if __name__ == "__main__":
     # Start GUI server, configure and run training
     network_gui.init(args.ip, args.port)
     torch.autograd.set_detect_anomaly(args.detect_anomaly)
-    training(
+    final_iteration = training(
         lp.extract(args),
         hp.extract(args),
         op.extract(args),
@@ -593,9 +630,17 @@ if __name__ == "__main__":
     print("\nTraining complete.")
 
     torch.cuda.empty_cache()
-    args.model_path = os.path.join("./output/", args.expname)
-    if args.model_path:
-        os.system(
-            f"python render.py --model_path {args.model_path} --configs {args.configs} --iteration -1 --render_ref_time 0 {'--predict_transient' if args.predict_transient else ''} {'--predict_color_deform' if args.predict_color_deform else ''} {'--convert_SHs_python' if args.convert_SHs_python else ''} {'--do' if args.do else ''} {'--gs2d' if args.gs2d else ''}"
-        )
-        os.system(f"python metrics.py --model_path {args.model_path}")
+    script_dir = Path(__file__).resolve().parent
+    render_cmd = [
+        sys.executable, str(script_dir / "render.py"), "--model_path", args.model_path,
+        "--iteration", str(final_iteration), "--render_ref_time", "0",
+    ]
+    if args.configs:
+        render_cmd.extend(["--configs", args.configs])
+    for flag in ("predict_transient", "predict_color_deform", "convert_SHs_python", "do", "gs2d"):
+        if getattr(args, flag):
+            render_cmd.append(f"--{flag}")
+    subprocess.run(render_cmd, shell=False, check=True)
+    metrics_path = script_dir / "metrics.py"
+    if metrics_path.is_file():
+        subprocess.run([sys.executable, str(metrics_path), "--model_path", args.model_path], shell=False, check=True)

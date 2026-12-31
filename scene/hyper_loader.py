@@ -12,7 +12,7 @@ from PIL import Image
 import math
 from tqdm import tqdm
 from scene.utils import Camera
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 from torch.utils.data import Dataset
 from utils.general_utils import PILtoTorch
 # from scene.dataset_readers import 
@@ -30,6 +30,8 @@ class CameraInfo(NamedTuple):
     width: int
     height: int
     time : float
+    time_index: Optional[int] = None
+    view_index: Optional[int] = None
 
 
 class Load_hyper_data(Dataset):
@@ -74,10 +76,11 @@ class Load_hyper_data(Dataset):
                     self.i_train.append(i)
         
 
-        self.all_cam = [meta_json[i]['camera_id'] for i in self.all_img]
-        self.all_time = [meta_json[i]['warp_id'] for i in self.all_img]
-        max_time = max(self.all_time)
-        self.all_time = [meta_json[i]['warp_id']/max_time for i in self.all_img]
+        # A camera ID identifies a capture stream; the frame index remains the UID.
+        self.all_cam = [meta_json[i].get('camera_id') for i in self.all_img]
+        self.all_time_idx = [meta_json[i]['warp_id'] for i in self.all_img]
+        max_time = max(self.all_time_idx)
+        self.all_time = [time_idx / max_time for time_idx in self.all_time_idx]
         self.selected_time = set(self.all_time)
         self.ratio = ratio
         self.max_time = max(self.all_time)
@@ -132,6 +135,7 @@ class Load_hyper_data(Dataset):
         image_name = self.all_img[idx].split("/")[-1]
         caminfo = CameraInfo(uid=idx, R=R, T=T, FovY=FovY, FovX=FovX, image=self.image_one_torch,
                               image_path=image_path, image_name=image_name, width=w, height=h, time=time,
+                              time_index=self.all_time_idx[idx], view_index=self.all_cam[idx],
                               )
         self.map[idx] = caminfo
         return caminfo  
@@ -153,6 +157,7 @@ class Load_hyper_data(Dataset):
         image_name = self.all_img[idx].split("/")[-1]
         caminfo = CameraInfo(uid=idx, R=R, T=T, FovY=FovY, FovX=FovX, image=image,
                               image_path=image_path, image_name=image_name, width=w, height=h, time=time,
+                              time_index=self.all_time_idx[idx], view_index=self.all_cam[idx],
                               )
         self.map[idx] = caminfo
         return caminfo  
@@ -179,6 +184,7 @@ def format_hyper_data(data_class, split):
         image_name = data_class.all_img[index].split("/")[-1]
         cam_info = CameraInfo(uid=uid, R=R, T=T, FovY=FovY, FovX=FovX, image=None,
                               image_path=image_path, image_name=image_name, width=int(data_class.w), height=int(data_class.h), time=time,
+                              time_index=data_class.all_time_idx[index], view_index=data_class.all_cam[index],
                               )
         cam_infos.append(cam_info)
     return cam_infos

@@ -14,7 +14,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 
 import numpy as np
 import torch
@@ -51,8 +51,8 @@ class CameraInfo(NamedTuple):
     width: int
     height: int
     time: float
-    time_index: int
-    view_index: int
+    time_index: Optional[int] = None
+    view_index: Optional[int] = None
 
 
 class SceneInfo(NamedTuple):
