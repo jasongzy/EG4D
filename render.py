@@ -9,8 +9,11 @@
 # For inquiries contact  george.drettakis@inria.fr
 #
 import os
+import shutil
 from argparse import ArgumentParser
+from contextlib import contextmanager, suppress
 from os import makedirs
+from pathlib import Path
 from time import perf_counter
 
 import imageio
@@ -20,6 +23,7 @@ import torch.nn.functional as F
 import torchvision
 from arguments import ModelHiddenParams, ModelParams, PipelineParams, get_combined_args
 from gaussian_renderer import GaussianModel, render
+from imageio_ffmpeg import count_frames_and_secs
 from scene import Scene
 from scene.cameras import Camera
 from tqdm import tqdm
@@ -37,29 +41,124 @@ def _write_render_frame(rendering, png_path, video_writer):
     video_writer.append_data(to8b(rendering).transpose(1, 2, 0))
 
 
+def _check_render_directories(directories):
+    for path in directories:
+        if path.is_symlink() or (path.exists() and not path.is_dir()):
+            raise ValueError(f"{path}: expected a render directory, not a link or other file")
+
+
+def _publish_render(stage, output_path, directories, frame_dirs, num_frames):
+    _check_render_directories((output_path.parent, *directories))
+    updates = {Path(folder) / f"{i:05d}.png": True for folder in frame_dirs for i in range(num_frames)}
+    for folder in frame_dirs:
+        dest = output_path / folder
+        if dest.is_dir():
+            for path in dest.iterdir():
+                stem = path.stem
+                if path.suffix == ".png" and stem.isascii() and stem.isdecimal() and stem == f"{int(stem):05d}":
+                    updates.setdefault(Path(folder) / path.name, False)
+    updates[Path("video_rgb.mp4")] = True
+
+    for relative in updates:
+        dest = output_path / relative
+        if not dest.is_symlink() and dest.exists() and not dest.is_file():
+            raise ValueError(f"{dest}: cannot replace a non-file render entry")
+
+    backup_dir = stage / "backup"
+    moved = []
+    created = []
+    try:
+        for directory in directories:
+            if not directory.exists():
+                directory.mkdir()
+                created.append(directory)
+        # Back up only managed entries; renaming a file link never writes to its target.
+        for relative, install in updates.items():
+            dest = output_path / relative
+            backup = None
+            if dest.is_symlink() or dest.exists():
+                backup = backup_dir / relative
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                dest.replace(backup)
+            moved.append((dest, backup))
+            if install:
+                (stage / relative).replace(dest)
+    except BaseException:
+        try:
+            for dest, backup in reversed(moved):
+                if backup is not None:
+                    backup.replace(dest)
+                else:
+                    dest.unlink(missing_ok=True)
+        except OSError as exc:
+            raise RuntimeError(f"Render rollback failed; remaining backups are in {backup_dir}") from exc
+        finally:
+            for directory in reversed(created):
+                with suppress(OSError):
+                    directory.rmdir()
+        raise
+
+
+@contextmanager
+def _staged_render(output_path, num_frames, *, save_gt=False, create_gt=True):
+    frame_dirs = ("renders", "gt") if save_gt else ("renders",)
+    directories = (output_path, output_path / "renders")
+    if create_gt:
+        directories += (output_path / "gt",)
+    _check_render_directories((output_path.parent, *directories))
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    stage = output_path.parent / f".{output_path.name}.rendering"
+    try:
+        stage.mkdir()
+    except FileExistsError:
+        raise RuntimeError(f"Render already in progress. If it stopped, move {stage} aside before retrying.")
+    published = False
+    try:
+        for directory in directories[1:]:
+            (stage / directory.name).mkdir()
+        video_path = stage / "video_rgb.mp4"
+        with imageio.get_writer(video_path, mode="I", fps=10, quality=8) as writer:
+            yield stage, writer
+        # FFmpeg's writer may close without raising even if it lost frames.
+        try:
+            encoded_frames, _ = count_frames_and_secs(video_path)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise RuntimeError(f"{output_path}: could not validate the encoded video") from exc
+        if encoded_frames != num_frames:
+            raise RuntimeError(f"{output_path}: encoded {encoded_frames} of {num_frames} frames")
+        if not os.path.lexists(output_path):
+            stage.rename(output_path)
+            stage = None
+        else:
+            _publish_render(stage, output_path, directories, frame_dirs, num_frames)
+        published = True
+    finally:
+        # If rollback itself failed, keep old files available for recovery.
+        if stage is not None and (
+            published or not any(p.is_symlink() or p.is_file() for p in (stage / "backup").rglob("*"))
+        ):
+            shutil.rmtree(stage)
+
+
 def render_set(model_path, name, iteration, views, gaussians, pipeline, background):
     num_views = len(views)
     if num_views == 0:
         return
 
     start = perf_counter()
-    output_path = os.path.join(model_path, name, "ours_{}".format(iteration))
-    render_path = os.path.join(output_path, "renders")
-    gts_path = os.path.join(output_path, "gt")
-    makedirs(render_path, exist_ok=True)
-    makedirs(gts_path, exist_ok=True)
-
+    output_path = Path(model_path) / name / f"ours_{iteration}"
+    save_gt = name in ("train", "test")
     gaussians.eval()
-    with imageio.get_writer(os.path.join(output_path, "video_rgb.mp4"), mode="I", fps=10, quality=8) as writer:
+    with _staged_render(output_path, num_views, save_gt=save_gt) as (stage, writer):
         for idx, view in enumerate(tqdm(views, desc="Rendering progress", dynamic_ncols=True)):
             filename = f"{idx:05d}.png"
             _write_render_frame(
                 render(view, gaussians, pipeline, background)["render"],
-                os.path.join(render_path, filename),
+                stage / "renders" / filename,
                 writer,
             )
-            if name in ("train", "test"):
-                torchvision.utils.save_image(view.original_image[0:3, :, :], os.path.join(gts_path, filename))
+            if save_gt:
+                torchvision.utils.save_image(view.original_image[0:3, :, :], stage / "gt" / filename)
     print("End-to-end FPS:", num_views / (perf_counter() - start))
 
 
@@ -67,9 +166,7 @@ def render_orbit(model_path, iteration, views: "list[Camera]", gaussians, pipeli
     if len(views) == 0:
         return
 
-    output_path = os.path.join(model_path, "orbit", "ours_{}".format(iteration))
-    render_path = os.path.join(output_path, "renders")
-    makedirs(render_path, exist_ok=True)
+    output_path = Path(model_path) / "orbit" / f"ours_{iteration}"
 
     H, W, radius = 576, 576, 4
     view = views[0]
@@ -84,7 +181,7 @@ def render_orbit(model_path, iteration, views: "list[Camera]", gaussians, pipeli
     times = list(np.linspace(0, 1, 25)) + list(np.linspace(1, 0, 25))
 
     gaussians.eval()
-    with imageio.get_writer(os.path.join(output_path, "video_rgb.mp4"), mode="I", fps=10, quality=8) as writer:
+    with _staged_render(output_path, len(azimuths), create_gt=False) as (stage, writer):
         for i, hor in enumerate(tqdm(azimuths, desc="Rendering progress", dynamic_ncols=True)):
             pose = orbit_camera(elevation, hor, cam.radius)
             cur_cam = MiniCam(
@@ -99,7 +196,7 @@ def render_orbit(model_path, iteration, views: "list[Camera]", gaussians, pipeli
             )
             _write_render_frame(
                 render(cur_cam, gaussians, pipeline, background)["render"],
-                os.path.join(render_path, f"{i:05d}.png"),
+                stage / "renders" / f"{i:05d}.png",
                 writer,
             )
 
