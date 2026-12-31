@@ -17,6 +17,7 @@
 
 ```bash
 git clone https://github.com/jasongzy/eg4d --recursive
+cd eg4d
 conda create -n eg4d python=3.10 
 conda activate eg4d
 
@@ -30,42 +31,52 @@ pip install -e ./submodules/diffusers
 
 ## Usage
 
+Run the examples from the EG4D repository root.
+
 ### Stage I: View & Dynamic Generation
 
-Download SVD-XL checkpoint from <https://huggingface.co/stabilityai/stable-video-diffusion-img2vid-xt-1-1> to `./submodules/generative-models/checkpoints/svd_xt_1_1.safetensors`.
+For `--version svd_xt`, download `svd_xt.safetensors` from <https://huggingface.co/stabilityai/stable-video-diffusion-img2vid-xt> to `./submodules/generative-models/checkpoints/svd_xt.safetensors`.
 
 Download SV3D checkpoint from <https://huggingface.co/stabilityai/sv3d> to `./submodules/generative-models/checkpoints/sv3d_p.safetensors`.
 
 ```bash
 name=luigi
-cd ./submodules/generative-models
-python scripts/sampling/simple_video_sample.py --version svd_xt --resize \
-    --input_path data/images/luigi.png --output_name ${name}
-cd ../..
-python prepare_dataset.py --video_path ./submodules/generative-models/outputs/simple_video_sample/svd_xt/${name}.mp4 \
-    --output_dir data/${name} --ref --ref_ema --ref_strength 0.5
+(
+    cd ./submodules/generative-models &&
+    python scripts/sampling/simple_video_sample.py --version svd_xt --resize \
+        --input_path "../../data/images/${name}.png" --output_name "$name"
+) &&
+python prepare_dataset.py \
+    --video_path "./submodules/generative-models/outputs/simple_video_sample/svd_xt/${name}.mp4" \
+    --output_dir "./data/${name}" --ref --ref_ema --ref_strength 0.5
 ```
+
+`prepare_dataset.py` uses the repository's `submodules/generative-models` by default, or a checkout specified with `--gm_path`. SV3D inherits `CUDA_VISIBLE_DEVICES` unless you pass `--gpu N`. Install `ffmpeg` for frame extraction; `--interp` additionally needs `ffprobe` and RIFE.
+
+Use a fresh output directory (or an empty `multiviews` directory) for a new SV3D run. To reuse existing `multiviews/00*.mp4` orbit videos, pass `--skip_sv3d`. If the views were already extracted, also pass `--skip_process_videos` (and `--interp` if reusing interpolated rather than raw views).
 
 ### Stage II: Coarse 4D Reconstruction
 
 ```bash
 name=luigi
 python train.py \
-    -s ../data/${name}/multiviews \
+    -s "./data/${name}/multiviews" \
     --configs arguments/sv4d.py \
-    --expname ${name}-coarse \
+    --expname "${name}-coarse" \
     --low_res_train
 ```
 
 ### Stage III: Diffusion Refinement
 
+Put a plain-text prompt describing your subject in `prompt.txt` in the dataset directory passed to `-s`. Pass the Stage II **fine** checkpoint file (by default, `fine_30000.pth`); passing a directory only works if it contains a `best_*.pth` checkpoint.
+
 ```bash
 name=luigi
 python train_refine.py \
-    -s ./data/${name}/multiviews \
+    -s "./data/${name}/multiviews" \
     --configs arguments/sv4d_refine.py \
-    --expname ${name}-refine \
-    --start_checkpoint path\to\stage2\ckpts \
+    --expname "${name}-refine" \
+    --start_checkpoint "./output/${name}-coarse/fine_30000.pth" \
     --do
 ```
 

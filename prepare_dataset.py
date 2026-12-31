@@ -1,8 +1,14 @@
 import argparse
 import json
 import os
-from glob import glob
+import shutil
+import subprocess
+import sys
+from fractions import Fraction
 from math import cos, radians, sin
+from pathlib import Path
+from shlex import join
+from tempfile import TemporaryDirectory
 
 import cv2
 import imageio
@@ -10,35 +16,49 @@ import numpy as np
 from tqdm import tqdm
 
 
+DEFAULT_GM_PATH = Path(__file__).resolve().parent / "submodules" / "generative-models"
+SAMPLER_PATH = Path("scripts/sampling/simple_video_sample.py")
+
+
 def extract_video_keyframes(video_path: str, output_dir: str = None, frame_interval=1, save=True):
     if save:
         os.makedirs(output_dir, exist_ok=True)
 
-    cap = cv2.VideoCapture(video_path)
-    # fps = int(cap.get(cv2.CAP_PROP_FPS))
-    # rate = cap.get(5)
-    # frame_num = cap.get(7)
+    cap = cv2.VideoCapture(str(video_path))
     frame_index = 0
     frames = []
-    while cap.isOpened():
-        ret, frame = cap.read()
-        if ret:
+    try:
+        if not cap.isOpened():
+            raise ValueError(f"Cannot open video: {video_path}")
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
             if frame_index % frame_interval == 0 and not (frame == 0).all():
                 frames.append(frame)
                 if save:
-                    cv2.imwrite(os.path.join(output_dir, f"{frame_index:06d}.jpg"), frame)
+                    frame_path = os.path.join(output_dir, f"{frame_index:06d}.jpg")
+                    if not cv2.imwrite(frame_path, frame):
+                        raise OSError(f"Cannot write keyframe: {frame_path}")
             frame_index += 1
-        else:
-            break
-    cap.release()
+    finally:
+        cap.release()
+    if not frames:
+        raise ValueError(f"No usable (non-black) frames in video: {video_path}")
     return frames
 
 
-def cmd_output(cmd):
-    with os.popen(cmd) as result:
-        context = result.read()
-        lines = context.splitlines()
-    return "\n".join(lines)
+def run_command(stage, command, **kwargs):
+    try:
+        return subprocess.run(command, check=True, **kwargs)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise RuntimeError(f"{stage}: {exc}") from exc
+
+
+def require_empty_dir(path, hint):
+    if path.is_dir() and any(path.iterdir()):
+        raise ValueError(f"Output directory is not empty: {path}. {hint}")
+    path.mkdir(parents=True, exist_ok=True)
 
 
 def process_videos(
@@ -51,54 +71,68 @@ def process_videos(
     colmap=False,
     verbose=False,
 ):
-    frame_dirs = [f.replace(".mp4", "") for f in sorted(glob(os.path.join(data_dir, "00*.mp4")))]
-    for frame_dir in tqdm(frame_dirs, desc="Processing videos", dynamic_ncols=True, leave=True):
-        input_video = f"{frame_dir}.mp4"
-        input_dir = os.path.join(frame_dir, raw_subdir)
-        input_frames_pattern = os.path.join(input_dir, "frame_%08d.png")
-        interp_dir = os.path.join(frame_dir, interp_subdir)
-        interp_frames_pattern = os.path.join(interp_dir, "%08d.png")
-        interp_video = os.path.join(interp_dir, "interp.mp4")
-        colmap_dir = os.path.join(frame_dir, "colmap")
-        # os.system(f"rm -r {frame_dir}")
-        os.makedirs(input_dir, exist_ok=True)
+    video_paths = sorted(p for p in Path(data_dir).resolve().glob("00*.mp4") if p.is_file())
+    ffmpeg = ["ffmpeg", "-nostdin", "-n", "-xerror"]
+    if not verbose:
+        ffmpeg += ["-hide_banner", "-loglevel", "error"]
+    stdout = None if verbose else subprocess.DEVNULL
+    for input_video in tqdm(video_paths, desc="Processing videos", dynamic_ncols=True, leave=True):
+        frame_dir = input_video.with_suffix("")
+        input_dir = frame_dir / raw_subdir
+        interp_dir = frame_dir / interp_subdir
+        colmap_dir = frame_dir / "colmap"
+        hint = "Move the existing results aside, or use --skip_process_videos to reuse them."
+        require_empty_dir(input_dir, hint)
+        if interp:
+            require_empty_dir(interp_dir, hint)
+        if colmap:
+            require_empty_dir(colmap_dir, "Move the existing COLMAP results aside first.")
 
-        # decode all frames
-        extract_cmd = f"ffmpeg -i {input_video} {input_frames_pattern}"
-        ffmpeg_quiet = " -hide_banner -loglevel error"
-        if not verbose:
-            extract_cmd += ffmpeg_quiet
-        os.system(extract_cmd)
+        run_command(
+            f"Extracting views from {input_video}",
+            [*ffmpeg, "-i", str(input_video), "frame_%08d.png"],
+            cwd=input_dir,
+        )
+        frame_count = sum(1 for path in input_dir.glob("frame_*.png") if path.is_file())
+        if not frame_count:
+            raise ValueError(f"No views extracted from {input_video} into {input_dir}")
 
         if interp:
-            os.makedirs(interp_dir)
-            ffprobe_cmd = f"ffprobe -show_streams {input_video} 2>&1"
-            ffprobe_cmd += """ | grep fps | awk '{split($0,a,"fps")}END{print a[1]}' | awk '{print $NF}'"""
-            fps = int(cmd_output(ffprobe_cmd))
-            frame_count = int(
-                cmd_output(
-                    f'ffmpeg -i {input_video} -v trace -hide_banner 2>&1 | grep -A 10 codec_type=0 | grep -oP "(?<=sample_count=)\d+"'
-                )
+            rate = run_command(
+                f"Reading frame rate of {input_video}",
+                ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                 "stream=avg_frame_rate", "-of", "csv=p=0", str(input_video)],
+                stdout=subprocess.PIPE,
+                text=True,
+            ).stdout.strip()
+            try:
+                fps = Fraction(rate)
+            except (ValueError, ZeroDivisionError) as exc:
+                raise ValueError(f"Invalid frame rate for {input_video}: {rate!r}") from exc
+            if fps <= 0:
+                raise ValueError(f"Invalid frame rate for {input_video}: {rate!r}")
+
+            run_command(
+                f"Interpolating views from {input_video}",
+                [str(Path(rife_dir).resolve() / "rife-ncnn-vulkan"), "-i", str(input_dir),
+                 "-o", str(interp_dir), "-m", "rife-v4.6", "-n", str(frame_count * interp_ratio)],
+                stdout=stdout,
             )
-
-            interp_cmd = f"{os.path.join(rife_dir, 'rife-ncnn-vulkan')} -i {input_dir} -o {interp_dir} -m rife-v4.6 -n {frame_count * interp_ratio}"
-            if not verbose:
-                interp_cmd += ">/dev/null 2>&1"
-            os.system(interp_cmd)
-
-            encode_cmd = f"ffmpeg -framerate {fps * interp_ratio} -i {interp_frames_pattern} -c:a copy -crf 20 -c:v libx264 -pix_fmt yuv420p {interp_video}"
-            if not verbose:
-                encode_cmd += ffmpeg_quiet
-            os.system(encode_cmd)
+            run_command(
+                f"Encoding interpolated views in {interp_dir}",
+                [*ffmpeg, "-framerate", str(fps * interp_ratio), "-i", "%08d.png",
+                 "-c:a", "copy", "-crf", "20", "-c:v", "libx264", "-pix_fmt", "yuv420p", "interp.mp4"],
+                cwd=interp_dir,
+            )
 
         if colmap:
             colmap_input_dir = interp_dir if interp else input_dir
-            os.makedirs(colmap_dir)
-            colmap_cmd = f"colmap automatic_reconstructor --image_path {colmap_input_dir} --workspace_path {colmap_dir} --dense=0 --single_camera=1"
-            if not verbose:
-                colmap_cmd += ">/dev/null 2>&1"
-            os.system(colmap_cmd)
-            # os.system(f"ns-process-data images --data {colmap_input_dir} --output-dir {frame_dir} --skip-colmap")
+            run_command(
+                f"Running COLMAP for {input_video}",
+                ["colmap", "automatic_reconstructor", "--image_path", str(colmap_input_dir),
+                 "--workspace_path", str(colmap_dir), "--dense=0", "--single_camera=1"],
+                stdout=stdout,
+            )
 
 
 def generate_transform_matrix(num_view=21, elevation_deg=10, r=4):
@@ -158,8 +192,18 @@ def create_meta(
     view_subdir="views",
     restore_subdir="restore",
 ):
-    view_list = sorted(glob(os.path.join(frame_list[0], image_subdir, f"*.{image_ext}")))
-    view_list = [os.path.basename(p) for p in view_list]
+    frame_list = [Path(frame) for frame in frame_list]
+
+    def view_names(frame_dir):
+        return sorted(p.name for p in (frame_dir / image_subdir).glob(f"*.{image_ext}") if p.is_file())
+
+    view_list = view_names(frame_list[0])
+    if not view_list:
+        raise ValueError(f"No .{image_ext} views found in {frame_list[0] / image_subdir}")
+    for frame_dir in frame_list[1:]:
+        if view_names(frame_dir) != view_list:
+            raise ValueError(f"View filenames in {frame_dir / image_subdir} do not match "
+                             f"{frame_list[0] / image_subdir}")
     time_list = list(np.linspace(0, 1, len(frame_list)))
 
     # # Get transform_matrix from colmap-based nerfstudio transforms.json
@@ -184,9 +228,7 @@ def create_meta(
                 image_path_new = os.path.join(data_dir, view_subdir, view_id, "images", f"{frame_id}.{image_ext}")
                 soft_link(image_path, image_path_new, relpath=True)
                 image_path = image_path_new
-            assert os.path.isfile(image_path), image_path
             restore_path = os.path.join(frame, restore_subdir, view)
-            # assert os.path.isfile(restore_path), restore_path
             data_dict = {
                 "file_path": os.path.splitext(os.path.relpath(image_path, data_dir))[0],
                 "restore_path": (
@@ -209,21 +251,21 @@ def create_meta(
 
 
 def soft_link(src, dst, relpath=False):
-    if os.path.exists(dst) or os.path.islink(dst):
-        os.remove(dst)
-    dst_dir = os.path.dirname(dst)
-    os.makedirs(dst_dir, exist_ok=True)
+    dst = Path(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
     if relpath:
-        src = os.path.relpath(src, os.path.dirname(dst))
-    os.system(f"ln -s {src} {dst}")
-    assert os.path.islink(dst)
+        src = os.path.relpath(src, dst.parent)
+    if dst.is_symlink():
+        dst.unlink()
+    dst.symlink_to(src)
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--video_path", type=str, default="data_train/tiger/tiger3/dynamic.mp4")
     parser.add_argument("--output_dir", type=str, default="data_train/tiger/tiger3_ref_s0.5")
-    parser.add_argument("--gm_path", type=str, default="generative-models")
+    parser.add_argument("--gm_path", type=Path, default=DEFAULT_GM_PATH,
+                        help="generative-models checkout (default: repository submodule)")
     parser.add_argument("--model", type=str, default="sv3d_p")
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--elevation", type=float, default=0.0)
@@ -232,62 +274,79 @@ if __name__ == "__main__":
     parser.add_argument("--ref_strength", type=float, default=0.5)
     parser.add_argument("--ref_ema", action="store_true", default=False)
     parser.add_argument("--fps", type=int, default=10)
-    parser.add_argument("--gpu", type=int, default=3)
+    parser.add_argument("--gpu", type=int, help="override CUDA_VISIBLE_DEVICES for SV3D")
     parser.add_argument("--skip_sv3d", action="store_true", default=False)
     parser.add_argument("--skip_process_videos", action="store_true", default=False)
     parser.add_argument("--interp", action="store_true", default=False)
     args = parser.parse_args()
 
-    os.environ["CUDA_VISIBLE_DEVICES"] = str(args.gpu)
+    if args.fps <= 0:
+        parser.error("--fps must be positive")
+    if args.skip_process_videos and not args.skip_sv3d:
+        parser.error("--skip_process_videos requires --skip_sv3d to reuse the existing videos and views")
+
     DATA_SUBDIR = "multiviews"
     RAW_SUBDIR = "raw"
     INTERP_SUBDIR = "interp"
     VIEW_SUBDIR = "views"
     RESTORE_SUBDIR = "restore/0.177"
     IMAGE_EXT = "png"
-    assert os.path.isfile(args.video_path)
-    os.makedirs(args.output_dir, exist_ok=True)
-    data_dir = os.path.join(args.output_dir, DATA_SUBDIR)
+    output_dir = Path(args.output_dir).resolve()
+    data_dir = output_dir / DATA_SUBDIR
 
     ### Run SV3D for each frame
-    if not args.skip_sv3d:
-        os.system(f"cp -a {args.video_path} {os.path.join(args.output_dir, 'dynamic.mp4')}")
-        extract_video_keyframes(args.video_path, data_dir)
-        cmd = f"cd {args.gm_path} && python scripts/sampling/simple_video_sample.py"
-        cmd += f" --input_path {os.path.abspath(data_dir)} --output_folder {os.path.abspath(data_dir)} --version {args.model} --decoding_t 1 --elevations_deg {float(args.elevation)}"
+    if args.skip_sv3d:
+        frame_list = sorted(path for path in data_dir.glob("00*.mp4") if path.is_file())
+        if not frame_list:
+            raise ValueError(f"--skip_sv3d found no existing orbit videos (00*.mp4) in {data_dir}")
+    else:
+        video_path = Path(args.video_path).resolve()
+        if not video_path.is_file():
+            raise FileNotFoundError(f"Input video not found: {video_path}")
+        gm_path = args.gm_path.resolve()
+        if not (gm_path / SAMPLER_PATH).is_file():
+            raise FileNotFoundError(
+                f"SV3D sampler not found: {gm_path / SAMPLER_PATH}. "
+                "Initialize the submodule with git submodule update --init --recursive or set --gm_path."
+            )
+        require_empty_dir(data_dir, "Use a fresh --output_dir or --skip_sv3d to reuse existing videos.")
+        frame_count = len(extract_video_keyframes(video_path, data_dir))
+        dynamic_video = output_dir / "dynamic.mp4"
+        if not dynamic_video.exists() or not video_path.samefile(dynamic_video):
+            shutil.copy2(video_path, dynamic_video)
+        cmd = [sys.executable, str(SAMPLER_PATH),
+               "--input_path", str(data_dir), "--output_folder", str(data_dir),
+               "--version", args.model, "--decoding_t", "1", "--elevations_deg", str(args.elevation)]
         if args.seed is not None:
-            cmd += f" --seed {args.seed}"
+            cmd += ["--seed", str(args.seed)]
         if not args.remove_bg:
-            cmd += " --keep_bg"
+            cmd += ["--keep_bg"]
         if args.ref:
-            cmd += " --ref"
+            cmd += ["--ref"]
         if args.ref_ema:
-            cmd += " --ref_ema"
-        cmd += f" --ref_strength {args.ref_strength}"
-        print(cmd)
-        os.system(cmd)
+            cmd += ["--ref_ema"]
+        cmd += ["--ref_strength", str(args.ref_strength)]
+        env = None if args.gpu is None else {**os.environ, "CUDA_VISIBLE_DEVICES": str(args.gpu)}
+        print(join(cmd), flush=True)
+        run_command(f"SV3D sampling in {gm_path}", cmd, cwd=gm_path, env=env)
+
+        frame_list = [data_dir / f"{i:06d}.mp4" for i in range(frame_count)]
+        actual = {path for path in data_dir.glob("*.mp4") if path.is_file()}
+        if actual != set(frame_list):
+            raise ValueError(
+                f"SV3D did not produce the expected sequence of {frame_count} numbered orbit videos in "
+                f"{data_dir} (found {len(actual)} MP4 files)"
+            )
 
     # Generate pseudo 4D video
-    frame_list = sorted(glob(os.path.join(data_dir, "00*.mp4")))
-    assert len(frame_list) > 0
-    frames = [extract_video_keyframes(vid_path, save=False) for vid_path in frame_list]
+    frames = []
+    for video_path in frame_list:
+        orbit_frames = extract_video_keyframes(video_path, save=False)
+        if frames and len(orbit_frames) != len(frames[0]):
+            raise ValueError(f"Orbit video {video_path} has {len(orbit_frames)} usable frames; "
+                             f"expected {len(frames[0])} as in {frame_list[0]}")
+        frames.append(orbit_frames)
     repeat = 5
-    imageio.mimwrite(
-        os.path.join(args.output_dir, "4d.mp4"),
-        [
-            cv2.cvtColor(frames[i % len(frames)][i // 2 % len(frames[0])], cv2.COLOR_BGR2RGB)
-            for i in range(len(frames) * repeat)
-        ],
-        fps=args.fps,
-    )
-    imageio.mimwrite(
-        os.path.join(args.output_dir, "back.mp4"),
-        [
-            cv2.cvtColor(frames[i % len(frames)][len(frames[0]) // 2], cv2.COLOR_BGR2RGB)
-            for i in range(len(frames) * repeat)
-        ],
-        fps=args.fps,
-    )
 
     ### Extract images from SV3D results (and optionally perform interpolation & COLMAP)
     if not args.skip_process_videos:
@@ -302,7 +361,7 @@ if __name__ == "__main__":
 
     ### Create D-NeRF like dataset structure
     data_train, data_test = create_meta(
-        [f.replace(".mp4", "") for f in frame_list],
+        [path.with_suffix("") for path in frame_list],
         data_dir,
         image_subdir=INTERP_SUBDIR if args.interp else RAW_SUBDIR,
         elevation=args.elevation,
@@ -311,6 +370,30 @@ if __name__ == "__main__":
         view_subdir=VIEW_SUBDIR,
         restore_subdir=RESTORE_SUBDIR,
     )
+
+    with TemporaryDirectory(dir=output_dir, prefix=".preview-") as staging:
+        for filename, view_index in (("4d.mp4", lambda i: i // 2 % len(frames[0])),
+                                     ("back.mp4", lambda i: len(frames[0]) // 2)):
+            preview = output_dir / filename
+            encoded = Path(staging) / filename
+            count = len(frames) * repeat
+            try:
+                imageio.mimwrite(
+                    encoded,
+                    [cv2.cvtColor(frames[i % len(frames)][view_index(i)], cv2.COLOR_BGR2RGB) for i in range(count)],
+                    fps=args.fps,
+                )
+                # imageio's FFmpeg writer does not always raise when the encoder fails.
+                cap = cv2.VideoCapture(str(encoded))
+                try:
+                    if not cap.isOpened() or cap.get(cv2.CAP_PROP_FRAME_COUNT) != count:
+                        raise OSError(f"Encoder did not produce a video with {count} frames")
+                finally:
+                    cap.release()
+                encoded.replace(preview)
+            except (OSError, RuntimeError, ValueError, cv2.error) as exc:
+                raise RuntimeError(f"Writing preview {preview}: {exc}") from exc
+
     camera_angle_x = 0.6911112070083618
     with open(os.path.join(data_dir, "transforms_train.json"), "w") as f:
         json.dump({"camera_angle_x": camera_angle_x, "frames": data_train}, f, indent=4, ensure_ascii=False)
@@ -319,3 +402,10 @@ if __name__ == "__main__":
     soft_link("transforms_test.json", os.path.join(data_dir, "transforms_val.json"), relpath=False)
 
     print(f"Done: {data_dir}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, RuntimeError, ValueError, cv2.error) as exc:
+        sys.exit(f"prepare_dataset: {exc}")
