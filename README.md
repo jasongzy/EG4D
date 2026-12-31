@@ -69,6 +69,12 @@ python train_refine.py \
     --do
 ```
 
+Optionally add `--refine_seed 42` to reuse the same SDXL random noise across
+frames of each view, independently of camera sampling order. Different views
+use separate random streams. If `view_index` is missing, the frame's camera UID
+is used instead. Omitting the flag (or passing `--refine_seed -1`) keeps the
+original RNG behavior.
+
 ## Citation
 
 ```bibtex

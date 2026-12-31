@@ -246,6 +246,8 @@ def scene_reconstruction(
                 text=text,
                 strength_step=opt.refine_step,
                 uid=viewpoint_cam.uid,
+                view_index=getattr(viewpoint_cam, "view_index", None),
+                refine_seed=None if opt.refine_seed == -1 else opt.refine_seed,
             )
             loss += opt.lambda_diffusion * loss_diffusion
         loss += Ll1 * 0

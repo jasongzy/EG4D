@@ -1,3 +1,4 @@
+from hashlib import blake2b
 from pathlib import Path
 
 from diffusers import AutoencoderKL, DDIMScheduler
@@ -24,8 +25,6 @@ from torchvision.transforms.functional import pil_to_tensor
 
 from utils.image_utils import psnr
 from utils.loss_utils import l1_loss, l1_loss_weighted, l2_loss, l2_loss_weighted, lpips_loss, ssim
-
-from .perpneg_utils import weighted_perpendicular_aggregator
 
 
 def get_mask(x):
@@ -81,9 +80,6 @@ def seed_everything(seed):
     # torch.backends.cudnn.benchmark = True
 
 
-img_cache = {}
-
-
 class StableDiffusion(nn.Module):
     def __init__(
         self,
@@ -99,6 +95,7 @@ class StableDiffusion(nn.Module):
         super().__init__()
         self.device = device
         self.sd_version = sd_version
+        self._refine_cache = {}
 
         print(f"[INFO] loading stable diffusion...")
 
@@ -220,14 +217,23 @@ class StableDiffusion(nn.Module):
         pred_mask=True,
         psnr_threshold=35, #0,
         uid=None,
+        view_index=None,
+        refine_seed=None,
     ):
-        # timestep ~ U(0.02, 0.98) to avoid very high/low noise level
-        # perform guidance (high scale from paper!)
-        # noise_pred_uncond, noise_pred_pos = noise_pred.chunk(2)
-        # noise_pred = noise_pred_uncond + guidance_scale * (noise_pred_pos - noise_pred_uncond)
-
-        if uid is not None and uid in img_cache:
-            image = img_cache[uid].to(ref_image)
+        cache_key = None
+        if uid is not None:
+            cache_key = (
+                uid,
+                refine_seed,
+                view_index if refine_seed is not None else None,
+                tuple(text) if isinstance(text, list) else text,
+                step,
+                guidance_scale,
+                psnr_threshold,
+                ref_image.shape,
+            )
+        if cache_key is not None and cache_key in self._refine_cache:
+            image = self._refine_cache[cache_key].to(ref_image)
         else:
             tmp_psnr = psnr(pred_rgb, ref_image).item()
             # print(tmp_psnr)
@@ -255,6 +261,13 @@ class StableDiffusion(nn.Module):
                 )
                 image = pil_to_tensor(image)[None, ...].to("cuda") / 255
             elif self.sd_version == "sdxl":
+                denoise_kwargs = {}
+                if refine_seed is not None:
+                    # Reset the stream on every miss; the view, not the frame, owns the noise.
+                    seed_key = f"view:{view_index}" if view_index is not None else f"uid:{uid}"
+                    digest = blake2b(f"{refine_seed}:{seed_key}".encode(), digest_size=8).digest()
+                    seed = int.from_bytes(digest, "little")
+                    denoise_kwargs["generator"] = torch.Generator(device=self.device).manual_seed(seed)
                 if self.is_turbo:
                     strength = 1 / step + 0.01
                     image = self.pipe_img2img.get_denoise(
@@ -263,6 +276,7 @@ class StableDiffusion(nn.Module):
                         guidance_scale=guidance_scale,
                         num_inference_steps=int(step),
                         strength=strength,
+                        **denoise_kwargs,
                     )[0].float()
                 else:
                     n_prompt = "text, blurry, fuzziness, bad face"
@@ -271,12 +285,14 @@ class StableDiffusion(nn.Module):
                         image=ref_image,
                         guidance_scale=guidance_scale,
                         negative_prompt=n_prompt,
+                        **denoise_kwargs,
                     ).float()
                 # save_image(image, "./example.png")
                 # save_image(ref_image, "./example_ref.png")
 
-            if uid is not None:
-                img_cache[uid] = image.cpu()
+            image = image.detach()
+            if cache_key is not None:
+                self._refine_cache[cache_key] = image.cpu()
 
         image = torch.clamp(image, min=0.0, max=1.0)
         if pred_mask:
@@ -441,7 +457,9 @@ def get_sds_loss(text, image_tensor):
         return loss_to_add[0]
 
 
-def get_diffusion_loss(image_tensor, ref_image=None, text=None, strength_step=10, uid=None):
+def get_diffusion_loss(
+    image_tensor, ref_image=None, text=None, strength_step=10, uid=None, view_index=None, refine_seed=None
+):
     if cur_diffusion_weight > 0:
         sd: StableDiffusion = guidance["SD"]
         loss_to_add = sd.train_step_diffusion(
@@ -452,6 +470,8 @@ def get_diffusion_loss(image_tensor, ref_image=None, text=None, strength_step=10
             ref_image=ref_image,
             # save_guidance_path=save_guidance_path,
             uid=uid,
+            view_index=view_index,
+            refine_seed=refine_seed,
         )
         return loss_to_add
 
