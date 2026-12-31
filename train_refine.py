@@ -14,7 +14,9 @@ import subprocess
 import sys
 from argparse import ArgumentParser, Namespace
 from glob import glob
+from pathlib import Path
 from random import randint
+from tempfile import TemporaryDirectory
 
 import lpips
 import numpy as np
@@ -40,6 +42,26 @@ try:
     TENSORBOARD_FOUND = True
 except ImportError:
     TENSORBOARD_FOUND = False
+
+
+def final_snapshot_path(scene: Scene, iteration: int):
+    destination = Path(scene.model_path) / "point_cloud" / f"iteration_{iteration}"
+    if os.path.lexists(destination):
+        raise FileExistsError(f"Refusing to overwrite {destination}; use a fresh --model_path.")
+    return destination
+
+
+def save_final_gaussians(scene: Scene, iteration: int):
+    destination = final_snapshot_path(scene, iteration)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".refine-", dir=destination.parent) as directory:
+        staged = Path(directory) / "snapshot"
+        staged.mkdir()
+        scene.gaussians.save_ply(str(staged / "point_cloud.ply"))
+        scene.gaussians.save_deformation(str(staged))
+        if os.path.lexists(destination):
+            raise FileExistsError(f"Refinement output appeared during save: {destination}")
+        staged.rename(destination)
 
 
 def scene_reconstruction(
@@ -80,8 +102,10 @@ def scene_reconstruction(
     max_iter_refine = 15000
     offset_iter = 5000
     iter_range = range(first_iter, min(train_iter, first_iter + max_iter_refine))
-    if stage == "fine" and not iter_range:
-        raise ValueError(f"No refinement iterations: checkpoint at {first_iter}, target {train_iter}")
+    if stage == "fine":
+        if not iter_range:
+            raise ValueError(f"No refinement iterations: checkpoint at {first_iter}, target {train_iter}")
+        final_snapshot_path(scene, iter_range.stop)
 
     gaussians._xyz.requires_grad = False
     # gaussians._features_dc.requires_grad = False
@@ -363,7 +387,7 @@ def scene_reconstruction(
         final_iteration = iter_range.stop
         print(f"\n[ITER {final_iteration}] Saving final refined Gaussians")
         with torch.no_grad():
-            scene.save(final_iteration, stage)
+            save_final_gaussians(scene, final_iteration)
         return final_iteration
 
 
@@ -604,8 +628,9 @@ if __name__ == "__main__":
     print("\nTraining complete.")
 
     torch.cuda.empty_cache()
+    script_dir = Path(__file__).resolve().parent
     render_cmd = [
-        sys.executable, "render.py", "--model_path", args.model_path,
+        sys.executable, str(script_dir / "render.py"), "--model_path", args.model_path,
         "--iteration", str(final_iteration), "--render_ref_time", "0",
     ]
     if args.configs:
@@ -613,6 +638,7 @@ if __name__ == "__main__":
     for flag in ("predict_transient", "predict_color_deform", "convert_SHs_python", "do", "gs2d"):
         if getattr(args, flag):
             render_cmd.append(f"--{flag}")
-    subprocess.run(render_cmd, check=True)
-    if os.path.isfile("metrics.py"):
-        subprocess.run([sys.executable, "metrics.py", "--model_path", args.model_path], check=True)
+    subprocess.run(render_cmd, shell=False, check=True)
+    metrics_path = script_dir / "metrics.py"
+    if metrics_path.is_file():
+        subprocess.run([sys.executable, str(metrics_path), "--model_path", args.model_path], shell=False, check=True)
