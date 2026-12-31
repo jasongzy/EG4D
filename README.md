@@ -1,5 +1,9 @@
 # EG4D: Explicit Generation of 4D Object without Score Distillation (ICLR 2025)
 
+![SDXL-Turbo refinement of a cat in a blue coat and a rabbit in a red robe](./assets/refinement.gif)
+
+**Refinement preview.** These are SDXL-Turbo targets generated from the paper's single-view clips with `--refine_seed 42`, not final 4D renders. Powered by Stability AI.
+
 ![framework](./assets/framework.png)
 
 > **EG4D: Explicit Generation of 4D Object without Score Distillation**
