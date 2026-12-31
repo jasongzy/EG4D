@@ -1,3 +1,4 @@
+from functools import lru_cache
 from hashlib import blake2b
 from pathlib import Path
 
@@ -12,19 +13,23 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.cuda.amp import custom_bwd, custom_fwd
-from torchvision.utils import save_image
+from torchvision.utils import make_grid
 
 sys.path.append(".")
 import lpips
 import numpy as np
-from diffusers.utils import load_image
 from PIL import Image
-from rembg import remove
+from rembg import new_session, remove
 from torchvision.transforms import ToPILImage
 from torchvision.transforms.functional import pil_to_tensor
 
 from utils.image_utils import psnr
 from utils.loss_utils import l1_loss, l1_loss_weighted, l2_loss, l2_loss_weighted, lpips_loss, ssim
+
+
+@lru_cache(maxsize=1)
+def _get_mask_session():
+    return new_session("u2net")
 
 
 def get_mask(x):
@@ -33,8 +38,8 @@ def get_mask(x):
         x_copy = x_copy[0]  # batch dim
     assert x_copy.shape[0] == 3
     input = ToPILImage()(x_copy)
-    output = remove(input, only_mask=True)
-    return torch.from_numpy(np.array(output)).to(x_copy.device)  # [H, W]
+    output = remove(input, only_mask=True, session=_get_mask_session())
+    return torch.from_numpy(np.array(output, dtype=np.uint8))  # [H, W]
 
 
 lpips_model = lpips.LPIPS(net="alex", verbose=False).cuda()
@@ -232,8 +237,10 @@ class StableDiffusion(nn.Module):
                 psnr_threshold,
                 ref_image.shape,
             )
-        if cache_key is not None and cache_key in self._refine_cache:
-            image = self._refine_cache[cache_key].to(ref_image)
+        cached = self._refine_cache.get(cache_key)
+        if cached is not None:
+            raw_image, mask = cached
+            image = raw_image.to(ref_image)
         else:
             tmp_psnr = psnr(pred_rgb, ref_image).item()
             # print(tmp_psnr)
@@ -242,9 +249,18 @@ class StableDiffusion(nn.Module):
             # else:
             #     print("use gt image as ref...")
 
+            denoise_kwargs = {}
+            if refine_seed is not None:
+                # Reset the stream on every miss; the view, not the frame, owns the noise.
+                seed_key = f"view:{view_index}" if view_index is not None else f"uid:{uid}"
+                digest = blake2b(f"{refine_seed}:{seed_key}".encode(), digest_size=8).digest()
+                seed = int.from_bytes(digest, "little")
+                denoise_kwargs["generator"] = torch.Generator(device=self.device).manual_seed(seed)
+
             if self.sd_version == "sdxl-ctrlnet":
-                save_image(ref_image, "./tmp.png")
-                image = load_image("./tmp.png").resize((1024, 1024))
+                # Match save_image's rounding without sharing a temporary PNG between runs.
+                pixels = make_grid(ref_image).mul(255).add_(0.5).clamp_(0, 255).to(torch.uint8)
+                image = ToPILImage()(pixels.cpu()).resize((1024, 1024))
 
                 depth_image = self.get_depth_map(image)
                 image = (
@@ -255,19 +271,13 @@ class StableDiffusion(nn.Module):
                         strength=self.strength,
                         num_inference_steps=50,
                         controlnet_conditioning_scale=self.controlnet_conditioning_scale,
+                        **denoise_kwargs,
                     )
                     .images[0]
                     .resize((576, 576))
                 )
-                image = pil_to_tensor(image)[None, ...].to("cuda") / 255
+                image = pil_to_tensor(image)[None, ...].to(ref_image.device) / 255
             elif self.sd_version == "sdxl":
-                denoise_kwargs = {}
-                if refine_seed is not None:
-                    # Reset the stream on every miss; the view, not the frame, owns the noise.
-                    seed_key = f"view:{view_index}" if view_index is not None else f"uid:{uid}"
-                    digest = blake2b(f"{refine_seed}:{seed_key}".encode(), digest_size=8).digest()
-                    seed = int.from_bytes(digest, "little")
-                    denoise_kwargs["generator"] = torch.Generator(device=self.device).manual_seed(seed)
                 if self.is_turbo:
                     strength = 1 / step + 0.01
                     image = self.pipe_img2img.get_denoise(
@@ -291,12 +301,18 @@ class StableDiffusion(nn.Module):
                 # save_image(ref_image, "./example_ref.png")
 
             image = image.detach()
+            mask = None
             if cache_key is not None:
-                self._refine_cache[cache_key] = image.cpu()
+                raw_image = image.cpu()
+                self._refine_cache[cache_key] = (raw_image, None)
 
         image = torch.clamp(image, min=0.0, max=1.0)
         if pred_mask:
-            mask = get_mask(image) / 255
+            if mask is None:
+                mask = get_mask(image)
+                if cache_key is not None:
+                    self._refine_cache[cache_key] = (raw_image, mask)
+            mask = mask.to(image.device) / 255
             # mse_loss = l1_loss_weighted(pred_rgb, image, mask)  # mse loss
             image = (image * mask + torch.ones_like(image) * (1 - mask)).clamp(min=0.0, max=1.0)
             mse_loss = l1_loss(pred_rgb, image)
