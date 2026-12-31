@@ -53,7 +53,9 @@ python prepare_dataset.py \
 
 `prepare_dataset.py` uses the repository's `submodules/generative-models` by default, or a checkout specified with `--gm_path`. SV3D inherits `CUDA_VISIBLE_DEVICES` unless you pass `--gpu N`. Install `ffmpeg` for frame extraction; `--interp` additionally needs `ffprobe` and RIFE.
 
-Use a fresh output directory (or an empty `multiviews` directory) for a new SV3D run. To reuse existing `multiviews/00*.mp4` orbit videos, pass `--skip_sv3d`. If the views were already extracted, also pass `--skip_process_videos` (and `--interp` if reusing interpolated rather than raw views).
+Use a fresh output directory (or an empty `multiviews` directory) for a new SV3D run. To reuse existing `multiviews/000000.mp4`, `000001.mp4`, ... orbit videos, pass `--skip_sv3d` with the original `--elevation`. If the views were already extracted, also pass `--skip_process_videos` (and `--interp` for interpolated views).
+
+Each SV3D orbit must contain 21 views (84 after interpolation). New runs record the frame count and elevation in `multiviews/sampling.json`. For older data without this file, check the elevation yourself; without `dynamic.mp4` as well, a missing tail of the sequence cannot be detected.
 
 ### Stage II: Coarse 4D Reconstruction
 

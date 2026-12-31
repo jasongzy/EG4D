@@ -18,6 +18,8 @@ from tqdm import tqdm
 
 DEFAULT_GM_PATH = Path(__file__).resolve().parent / "submodules" / "generative-models"
 SAMPLER_PATH = Path("scripts/sampling/simple_video_sample.py")
+INTERP_RATIO = 4
+SV3D_VIEWS = 21
 
 
 def extract_video_keyframes(video_path: str, output_dir: str = None, frame_interval=1, save=True):
@@ -48,9 +50,11 @@ def extract_video_keyframes(video_path: str, output_dir: str = None, frame_inter
     return frames
 
 
-def run_command(stage, command, **kwargs):
+def run_command(stage, command, *, cwd=None, env=None, stdout=None):
+    if not isinstance(command, list) or not command:
+        raise TypeError("Expected a non-empty argument list")
     try:
-        return subprocess.run(command, check=True, **kwargs)
+        return subprocess.run(command, shell=False, check=True, cwd=cwd, env=env, stdout=stdout, text=True)
     except (OSError, subprocess.CalledProcessError) as exc:
         raise RuntimeError(f"{stage}: {exc}") from exc
 
@@ -61,17 +65,57 @@ def require_empty_dir(path, hint):
     path.mkdir(parents=True, exist_ok=True)
 
 
+def preview_frames(videos, repeat=5):
+    # The two previews need only a few views per timestamp, not the full 4D grid.
+    count = len(videos)
+    rotating = [None] * (count * repeat)
+    back = []
+    for t, video in enumerate(videos):
+        orbit = extract_video_keyframes(video, save=False)
+        if len(orbit) != SV3D_VIEWS:
+            raise ValueError(f"Orbit video {video} has {len(orbit)} usable frames; expected {SV3D_VIEWS}")
+        for i in range(t, len(rotating), count):
+            rotating[i] = orbit[i // 2 % SV3D_VIEWS]
+        back.append(orbit[SV3D_VIEWS // 2])
+    return {"4d.mp4": rotating, "back.mp4": back * repeat}
+
+
+def write_previews(previews, output_dir, fps):
+    with TemporaryDirectory(dir=output_dir, prefix=".preview-") as staging:
+        for filename, frames in previews.items():
+            encoded = Path(staging) / filename
+            try:
+                with imageio.get_writer(encoded, fps=fps) as writer:
+                    for frame in frames:
+                        writer.append_data(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+                # imageio's FFmpeg writer does not always raise when the encoder fails.
+                cap = cv2.VideoCapture(str(encoded))
+                try:
+                    if not cap.isOpened() or cap.get(cv2.CAP_PROP_FRAME_COUNT) != len(frames):
+                        raise OSError(f"Encoder did not produce a video with {len(frames)} frames")
+                finally:
+                    cap.release()
+            except (OSError, RuntimeError, ValueError, cv2.error) as exc:
+                raise RuntimeError(f"Writing preview {output_dir / filename}: {exc}") from exc
+        for filename in previews:
+            (Path(staging) / filename).replace(output_dir / filename)
+
+
+def orbit_videos(data_dir):
+    return sorted(p for p in Path(data_dir).resolve().glob("*.mp4") if p.is_file() and p.stem.isdigit())
+
+
 def process_videos(
     data_dir: str,
     raw_subdir="raw",
     interp=False,
     interp_subdir="interp",
-    interp_ratio=4,
+    interp_ratio=INTERP_RATIO,
     rife_dir="rife-ncnn-vulkan",
     colmap=False,
     verbose=False,
 ):
-    video_paths = sorted(p for p in Path(data_dir).resolve().glob("00*.mp4") if p.is_file())
+    video_paths = orbit_videos(data_dir)
     ffmpeg = ["ffmpeg", "-nostdin", "-n", "-xerror"]
     if not verbose:
         ffmpeg += ["-hide_banner", "-loglevel", "error"]
@@ -103,7 +147,6 @@ def process_videos(
                 ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
                  "stream=avg_frame_rate", "-of", "csv=p=0", str(input_video)],
                 stdout=subprocess.PIPE,
-                text=True,
             ).stdout.strip()
             try:
                 fps = Fraction(rate)
@@ -191,6 +234,8 @@ def create_meta(
     image_ext="png",
     view_subdir="views",
     restore_subdir="restore",
+    expected_views=None,
+    verify_images=False,
 ):
     frame_list = [Path(frame) for frame in frame_list]
 
@@ -200,10 +245,21 @@ def create_meta(
     view_list = view_names(frame_list[0])
     if not view_list:
         raise ValueError(f"No .{image_ext} views found in {frame_list[0] / image_subdir}")
-    for frame_dir in frame_list[1:]:
-        if view_names(frame_dir) != view_list:
+    if expected_views is not None:
+        prefix = "frame_" if image_subdir == "raw" else ""
+        first = 0 if not prefix and view_list[0] == f"00000000.{image_ext}" else 1
+        expected = [f"{prefix}{i:08d}.{image_ext}" for i in range(first, first + expected_views)]
+        if view_list != expected:
+            raise ValueError(f"Expected {expected_views} consecutive views in {frame_list[0] / image_subdir}")
+    for frame_dir in frame_list:
+        if frame_dir != frame_list[0] and view_names(frame_dir) != view_list:
             raise ValueError(f"View filenames in {frame_dir / image_subdir} do not match "
                              f"{frame_list[0] / image_subdir}")
+        if verify_images:
+            for view in view_list:
+                path = frame_dir / image_subdir / view
+                if cv2.imread(str(path), cv2.IMREAD_UNCHANGED) is None:
+                    raise ValueError(f"Cannot read reused view: {path}")
     time_list = list(np.linspace(0, 1, len(frame_list)))
 
     # # Get transform_matrix from colmap-based nerfstudio transforms.json
@@ -256,7 +312,11 @@ def soft_link(src, dst, relpath=False):
     if relpath:
         src = os.path.relpath(src, dst.parent)
     if dst.is_symlink():
+        if os.readlink(dst) == str(src):
+            return
         dst.unlink()
+    elif dst.exists():
+        raise FileExistsError(f"Refusing to replace a non-symlink: {dst}. Move it aside before retrying.")
     dst.symlink_to(src)
 
 
@@ -285,20 +345,48 @@ def main():
     if args.skip_process_videos and not args.skip_sv3d:
         parser.error("--skip_process_videos requires --skip_sv3d to reuse the existing videos and views")
 
+    output_dir = Path(args.output_dir).resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    lock = output_dir / ".preparing"
+    try:
+        lock.mkdir()
+    except FileExistsError:
+        raise RuntimeError(f"Another run may be using {output_dir}. Remove {lock} only if that run stopped.")
+    try:
+        prepare_dataset(args, output_dir)
+    finally:
+        lock.rmdir()
+
+
+def prepare_dataset(args, output_dir):
     DATA_SUBDIR = "multiviews"
     RAW_SUBDIR = "raw"
     INTERP_SUBDIR = "interp"
     VIEW_SUBDIR = "views"
     RESTORE_SUBDIR = "restore/0.177"
     IMAGE_EXT = "png"
-    output_dir = Path(args.output_dir).resolve()
     data_dir = output_dir / DATA_SUBDIR
+    dynamic_video = output_dir / "dynamic.mp4"
+    sampling_info = data_dir / "sampling.json"
 
     ### Run SV3D for each frame
     if args.skip_sv3d:
-        frame_list = sorted(path for path in data_dir.glob("00*.mp4") if path.is_file())
+        frame_list = orbit_videos(data_dir)
         if not frame_list:
-            raise ValueError(f"--skip_sv3d found no existing orbit videos (00*.mp4) in {data_dir}")
+            raise ValueError(f"--skip_sv3d found no numbered orbit videos in {data_dir}")
+        if sampling_info.is_file():
+            info = json.loads(sampling_info.read_text())
+            if not isinstance(info, dict) or not isinstance(info.get("frame_count"), int) or "elevation" not in info:
+                raise ValueError(f"Invalid sampling metadata: {sampling_info}")
+            if args.elevation != info["elevation"]:
+                raise ValueError(f"Existing orbits were sampled with --elevation {info['elevation']}")
+            frame_count = info["frame_count"]
+        elif dynamic_video.is_file():
+            frame_count = len(extract_video_keyframes(dynamic_video, save=False))
+        else:
+            frame_count = len(frame_list)
+        if len(frame_list) != frame_count or any(p.name != f"{i:06d}.mp4" for i, p in enumerate(frame_list)):
+            raise ValueError(f"Expected {frame_count} consecutive orbit videos starting at 000000.mp4 in {data_dir}")
     else:
         video_path = Path(args.video_path).resolve()
         if not video_path.is_file():
@@ -311,9 +399,12 @@ def main():
             )
         require_empty_dir(data_dir, "Use a fresh --output_dir or --skip_sv3d to reuse existing videos.")
         frame_count = len(extract_video_keyframes(video_path, data_dir))
-        dynamic_video = output_dir / "dynamic.mp4"
         if not dynamic_video.exists() or not video_path.samefile(dynamic_video):
-            shutil.copy2(video_path, dynamic_video)
+            with TemporaryDirectory(dir=output_dir) as staging:
+                copied = Path(staging) / dynamic_video.name
+                shutil.copy2(video_path, copied)
+                copied.replace(dynamic_video)
+        sampling_info.write_text(json.dumps({"frame_count": frame_count, "elevation": args.elevation}))
         cmd = [sys.executable, str(SAMPLER_PATH),
                "--input_path", str(data_dir), "--output_folder", str(data_dir),
                "--version", args.model, "--decoding_t", "1", "--elevations_deg", str(args.elevation)]
@@ -338,15 +429,10 @@ def main():
                 f"{data_dir} (found {len(actual)} MP4 files)"
             )
 
-    # Generate pseudo 4D video
-    frames = []
-    for video_path in frame_list:
-        orbit_frames = extract_video_keyframes(video_path, save=False)
-        if frames and len(orbit_frames) != len(frames[0]):
-            raise ValueError(f"Orbit video {video_path} has {len(orbit_frames)} usable frames; "
-                             f"expected {len(frames[0])} as in {frame_list[0]}")
-        frames.append(orbit_frames)
-    repeat = 5
+    previews = preview_frames(frame_list)
+    validation_link = data_dir / "transforms_val.json"
+    if validation_link.exists() and not validation_link.is_symlink():
+        raise FileExistsError(f"Refusing to replace a non-symlink: {validation_link}. Move it aside before retrying.")
 
     ### Extract images from SV3D results (and optionally perform interpolation & COLMAP)
     if not args.skip_process_videos:
@@ -369,37 +455,18 @@ def main():
         image_ext=IMAGE_EXT,
         view_subdir=VIEW_SUBDIR,
         restore_subdir=RESTORE_SUBDIR,
+        expected_views=SV3D_VIEWS * (INTERP_RATIO if args.interp else 1),
+        verify_images=args.skip_process_videos,
     )
 
-    with TemporaryDirectory(dir=output_dir, prefix=".preview-") as staging:
-        for filename, view_index in (("4d.mp4", lambda i: i // 2 % len(frames[0])),
-                                     ("back.mp4", lambda i: len(frames[0]) // 2)):
-            preview = output_dir / filename
-            encoded = Path(staging) / filename
-            count = len(frames) * repeat
-            try:
-                imageio.mimwrite(
-                    encoded,
-                    [cv2.cvtColor(frames[i % len(frames)][view_index(i)], cv2.COLOR_BGR2RGB) for i in range(count)],
-                    fps=args.fps,
-                )
-                # imageio's FFmpeg writer does not always raise when the encoder fails.
-                cap = cv2.VideoCapture(str(encoded))
-                try:
-                    if not cap.isOpened() or cap.get(cv2.CAP_PROP_FRAME_COUNT) != count:
-                        raise OSError(f"Encoder did not produce a video with {count} frames")
-                finally:
-                    cap.release()
-                encoded.replace(preview)
-            except (OSError, RuntimeError, ValueError, cv2.error) as exc:
-                raise RuntimeError(f"Writing preview {preview}: {exc}") from exc
+    write_previews(previews, output_dir, args.fps)
 
     camera_angle_x = 0.6911112070083618
     with open(os.path.join(data_dir, "transforms_train.json"), "w") as f:
         json.dump({"camera_angle_x": camera_angle_x, "frames": data_train}, f, indent=4, ensure_ascii=False)
     with open(os.path.join(data_dir, "transforms_test.json"), "w") as f:
         json.dump({"camera_angle_x": camera_angle_x, "frames": data_test}, f, indent=4, ensure_ascii=False)
-    soft_link("transforms_test.json", os.path.join(data_dir, "transforms_val.json"), relpath=False)
+    soft_link("transforms_test.json", validation_link)
 
     print(f"Done: {data_dir}")
 
