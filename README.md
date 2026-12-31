@@ -30,7 +30,7 @@
 
 <p align="center">
   <a href="./gallery/README.md"><img src="./assets/monkey-tiger.gif" width="768" alt="Single-view refinement previews of a monkey riding a bicycle and a tiger playing guitar"></a><br>
-  <strong>Figure 3 subjects</strong> · Single-view SDXL-Turbo refinement targets, not 4D renders.<br>
+  <strong>Figure 3 subjects</strong> · Single-view SDXL-Turbo refinement previews<br>
   <a href="./gallery/README.md">See all six previews and how they were made →</a> · <sub>Powered by Stability AI</sub>
 </p>
 

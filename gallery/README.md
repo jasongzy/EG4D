@@ -6,7 +6,7 @@
 
 ## Single-view refinement
 
-We ran SDXL-Turbo on six single-view clips from the supplement. The GIFs show the resulting refinement targets, **not** renders from a trained 4D model. The figure numbers point to the same subjects in the paper.
+These GIFs show SDXL-Turbo refinement targets for six single-view clips from the supplement. The figure numbers point to the same subjects in the paper.
 
 <p align="center">
   <img src="../assets/astronaut-horse.gif" width="48%" alt="An astronaut riding a white horse">
