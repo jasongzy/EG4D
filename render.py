@@ -11,7 +11,7 @@
 import os
 from argparse import ArgumentParser
 from os import makedirs
-from time import time
+from time import perf_counter
 
 import imageio
 import numpy as np
@@ -32,57 +32,43 @@ from utils.mesh_utils import MiniCam, OrbitCamera, mipmap_linear_grid_put_2d, or
 to8b = lambda x: (255 * np.clip(x.cpu().numpy(), 0, 1)).astype(np.uint8)
 
 
+def _write_render_frame(rendering, png_path, video_writer):
+    torchvision.utils.save_image(rendering, png_path)
+    video_writer.append_data(to8b(rendering).transpose(1, 2, 0))
+
+
 def render_set(model_path, name, iteration, views, gaussians, pipeline, background):
-    render_path = os.path.join(model_path, name, "ours_{}".format(iteration), "renders")
-    gts_path = os.path.join(model_path, name, "ours_{}".format(iteration), "gt")
+    num_views = len(views)
+    if num_views == 0:
+        return
+
+    start = perf_counter()
+    output_path = os.path.join(model_path, name, "ours_{}".format(iteration))
+    render_path = os.path.join(output_path, "renders")
+    gts_path = os.path.join(output_path, "gt")
     makedirs(render_path, exist_ok=True)
     makedirs(gts_path, exist_ok=True)
 
-    render_images = []
-    gt_list = []
-    render_list = []
-    means3D_list = []
-    # gaussians.prune_points(gaussians.get_opacity.squeeze(-1) < 0.01)
     gaussians.eval()
-    for idx, view in enumerate(tqdm(views, desc="Rendering progress", dynamic_ncols=True)):
-        if idx == 0:
-            time1 = time()
-        render_pkg = render(view, gaussians, pipeline, background)
-        rendering = render_pkg["render"]
-        means3D_deform = render_pkg["means3D_deform"]
-
-        # torchvision.utils.save_image(rendering, os.path.join(render_path, '{0:05d}'.format(idx) + ".png"))
-        render_images.append(to8b(rendering).transpose(1, 2, 0))
-        # print(to8b(rendering).shape)
-        render_list.append(rendering)
-        means3D_list.append(means3D_deform)
-        if name in ["train", "test"]:
-            gt = view.original_image[0:3, :, :]
-            # torchvision.utils.save_image(gt, os.path.join(gts_path, '{0:05d}'.format(idx) + ".png"))
-            gt_list.append(gt)
-    time2 = time()
-    print("FPS:", (len(views) - 1) / (time2 - time1))
-    count = 0
-    print("writing training images.")
-    if len(gt_list) != 0:
-        for image in tqdm(gt_list):
-            torchvision.utils.save_image(image, os.path.join(gts_path, "{0:05d}".format(count) + ".png"))
-            count += 1
-    count = 0
-    print("writing rendering images.")
-    if len(render_list) != 0:
-        for image in tqdm(render_list):
-            torchvision.utils.save_image(image, os.path.join(render_path, "{0:05d}".format(count) + ".png"))
-            count += 1
-    imageio.mimwrite(
-        os.path.join(model_path, name, "ours_{}".format(iteration), "video_rgb.mp4"), render_images, fps=10, quality=8
-    )
+    with imageio.get_writer(os.path.join(output_path, "video_rgb.mp4"), mode="I", fps=10, quality=8) as writer:
+        for idx, view in enumerate(tqdm(views, desc="Rendering progress", dynamic_ncols=True)):
+            filename = f"{idx:05d}.png"
+            _write_render_frame(
+                render(view, gaussians, pipeline, background)["render"],
+                os.path.join(render_path, filename),
+                writer,
+            )
+            if name in ("train", "test"):
+                torchvision.utils.save_image(view.original_image[0:3, :, :], os.path.join(gts_path, filename))
+    print("End-to-end FPS:", num_views / (perf_counter() - start))
 
 
 def render_orbit(model_path, iteration, views: "list[Camera]", gaussians, pipeline, background):
-    name = "orbit"
-    render_path = os.path.join(model_path, name, "ours_{}".format(iteration), "renders")
-    os.system(f"rm -r {render_path}")
+    if len(views) == 0:
+        return
+
+    output_path = os.path.join(model_path, "orbit", "ours_{}".format(iteration))
+    render_path = os.path.join(output_path, "renders")
     makedirs(render_path, exist_ok=True)
 
     H, W, radius = 576, 576, 4
@@ -97,37 +83,25 @@ def render_orbit(model_path, iteration, views: "list[Camera]", gaussians, pipeli
     # times = np.linspace(0, 1, len(azimuths))
     times = list(np.linspace(0, 1, 25)) + list(np.linspace(1, 0, 25))
 
-    render_images = []
-    render_list = []
     gaussians.eval()
-    for i, hor in enumerate(tqdm(azimuths, desc="Rendering progress", dynamic_ncols=True)):
-        # render image
-        pose = orbit_camera(elevation, hor, cam.radius)
-        cur_cam = MiniCam(
-            pose,
-            render_resolution,
-            render_resolution,
-            cam.fovy,
-            cam.fovx,
-            cam.near,
-            cam.far,
-            time=times[i % len(times)],
-        )
-        render_pkg = render(cur_cam, gaussians, pipeline, background)
-        rendering = render_pkg["render"]
-        # torchvision.utils.save_image(rendering, os.path.join(render_path, '{0:05d}'.format(idx) + ".png"))
-        render_images.append(to8b(rendering).transpose(1, 2, 0))
-        # print(to8b(rendering).shape)
-        render_list.append(rendering)
-    count = 0
-    print("writing rendering images.")
-    if len(render_list) != 0:
-        for image in tqdm(render_list):
-            torchvision.utils.save_image(image, os.path.join(render_path, "{0:05d}".format(count) + ".png"))
-            count += 1
-    imageio.mimwrite(
-        os.path.join(model_path, name, "ours_{}".format(iteration), "video_rgb.mp4"), render_images, fps=10, quality=8
-    )
+    with imageio.get_writer(os.path.join(output_path, "video_rgb.mp4"), mode="I", fps=10, quality=8) as writer:
+        for i, hor in enumerate(tqdm(azimuths, desc="Rendering progress", dynamic_ncols=True)):
+            pose = orbit_camera(elevation, hor, cam.radius)
+            cur_cam = MiniCam(
+                pose,
+                render_resolution,
+                render_resolution,
+                cam.fovy,
+                cam.fovx,
+                cam.near,
+                cam.far,
+                time=times[i % len(times)],
+            )
+            _write_render_frame(
+                render(cur_cam, gaussians, pipeline, background)["render"],
+                os.path.join(render_path, f"{i:05d}.png"),
+                writer,
+            )
 
 
 @torch.no_grad()
